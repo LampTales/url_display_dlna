@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit;
 import javax.xml.parsers.DocumentBuilderFactory;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
@@ -62,6 +63,27 @@ public class DlnaRendererTest {
     @Test
     public void ignoresDevicesWithoutAvTransport() throws Exception {
         assertNull(parse(description("", "", "urn:schemas-upnp-org:service:ContentDirectory:1", "/control")));
+    }
+
+    @Test
+    public void keepsPureKAvTransportCandidateWhenDescriptionIsUnavailable() {
+        DlnaRenderer renderer = DlnaRenderer.incompleteFromSsdp(
+                "http://192.168.1.50:49152/device.xml",
+                "uuid:renderer-1::urn:schemas-upnp-org:service:AVTransport:1",
+                "urn:schemas-upnp-org:service:AVTransport:1",
+                "Portable SDK for UPnP devices/1.6.25",
+                "redsonic");
+        assertNotNull(renderer);
+        assertFalse(renderer.descriptionComplete);
+        assertEquals("http://192.168.1.50:49152/AVTransport/action", renderer.controlUrl);
+        assertTrue(renderer.toString().contains("纯K"));
+    }
+
+    @Test
+    public void doesNotKeepSsdpCandidateWithoutAvTransport() {
+        assertNull(DlnaRenderer.incompleteFromSsdp(
+                "http://192.168.1.50:49152/device.xml", "uuid:renderer-1",
+                "upnp:rootdevice", "Some UPnP device", null));
     }
 
     @Test

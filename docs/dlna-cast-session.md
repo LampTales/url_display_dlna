@@ -250,8 +250,13 @@ Macast 源码追踪器会把日志写入 `tools/macast-trace-data/trace.log`；�
 
 ## 当前结论和边界
 
-- 已确认纯 K 屏幕使用的是标准 DLNA MediaRenderer 控制链路，至少 OPPO 视频
-  的这条投屏路径不需要私有 SOAP 协议。
+- 纯 K 会通过 SSDP 广播 `MediaRenderer`，部分动态地址也会提供标准
+  `AVTransport:1` 描述；但另一些地址的 `description.xml` 返回 `204 No Content`。
+  这说明它同时暴露了标准 DLNA 接口和 HeyCast/Lelink 兼容入口，不能据此断定
+  所有控制动作都走标准 SOAP。
+- 包间二维码是纯 K 的一次性场所配对步骤，由微信或系统服务完成；应用投屏时
+  不需要再次实现或执行二维码授权。当前应用只使用配对完成后可见的 SSDP 和
+  标准描述接口。
 - 已确认手机 HTTP 媒体地址必须能被本机直接访问；手机和本机要在同一局域网，
   并允许手机提供媒体服务的端口通过防火墙。
 - 当前记录覆盖控制面。若要分析卡顿、HTTP Range、断点续传或编码兼容性，

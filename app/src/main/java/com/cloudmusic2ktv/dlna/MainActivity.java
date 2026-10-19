@@ -25,6 +25,7 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.CheckBox;
+import android.widget.Toast;
 import android.Manifest;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -34,6 +35,8 @@ import android.provider.Settings;
 import android.content.ActivityNotFoundException;
 import java.io.IOException;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import android.provider.OpenableColumns;
@@ -48,6 +51,7 @@ public class MainActivity extends Activity {
     private Button scanButton, pauseButton, stopButton, castButton, forgetButton, castingBar;
     private TextView clearButton;
     private TextView stateText, messageText, timeText;
+    private TextView discoveryStatus;
     private SeekBar seekBar;
     private CheckBox relayMode;
     private TextView relayHint;
@@ -185,6 +189,9 @@ public class MainActivity extends Activity {
         backgroundButton = button(root, "允许后台运行（减少锁屏中断）", this::allowBackground);
         scanButton = Ui.button(this, "搜索 DLNA 设备", view -> discover(), true);
         root.addView(scanButton); Ui.margin(scanButton, 0, Ui.dp(this, 10), 0, 0);
+        discoveryStatus = Ui.label(this, "", 13, Ui.MUTED);
+        discoveryStatus.setVisibility(View.GONE);
+        root.addView(discoveryStatus);
         deviceList = new LinearLayout(this);
         deviceList.setOrientation(LinearLayout.VERTICAL); deviceList.setBackgroundColor(Ui.SURFACE); root.addView(deviceList);
         castingBar = Ui.button(this, "未连接设备", view -> openCastDetails(), false);
@@ -314,24 +321,33 @@ public class MainActivity extends Activity {
     }
 
     private void discover() {
-        hideKeyboard(); scanButton.setEnabled(false); showDeviceMessage("正在搜索…");
+        hideKeyboard(); scanButton.setEnabled(false); setDiscoveryStatus("正在搜索…");
+        showDeviceMessage("等待搜索结果…");
         new Thread(() -> {
             WifiManager.MulticastLock lock = null;
             try {
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                 if (wifi == null) throw new IOException("没有可用 Wi-Fi");
                 lock = wifi.createMulticastLock("url_display_dlna"); lock.acquire();
-                List<DlnaRenderer> found = DlnaRenderer.discover(4000);
+                List<DlnaRenderer> found = DlnaRenderer.discover(12000);
                 Log.i(LOG_TAG, "Discovery finished; renderer count=" + found.size());
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
+                    List<DlnaRenderer> ordered = new ArrayList<>(found);
+                    ordered.sort(Comparator.comparing(renderer -> renderer.descriptionComplete ? 0 : 1));
                     deviceList.removeAllViews();
-                    if (found.isEmpty()) showDeviceMessage("没有发现设备，请确认同一 Wi-Fi 后重试");
-                    for (int i = 0; i < found.size(); i++) {
-                        DlnaRenderer target = found.get(i);
-                        TextView row = Ui.listRow(this, target.toString(), view -> play(target));
+                    setDiscoveryStatus(ordered.isEmpty()
+                            ? "搜索完成，未发现设备"
+                            : "搜索完成，共发现 " + ordered.size() + " 台设备");
+                    if (ordered.isEmpty()) showDeviceMessage("没有发现设备，请确认同一 Wi-Fi 后重试");
+                    for (int i = 0; i < ordered.size(); i++) {
+                        DlnaRenderer target = ordered.get(i);
+                        String label = target.descriptionComplete ? target.toString()
+                                : target.toString() + " · 描述不可用，可能无法投屏";
+                        TextView row = Ui.listRow(this, label, view -> play(target));
+                        if (!target.descriptionComplete) row.setTextColor(Ui.MUTED);
                         deviceList.addView(row);
-                        if (i + 1 < found.size()) {
+                        if (i + 1 < ordered.size()) {
                             View divider = new View(this); divider.setBackgroundColor(Ui.BORDER);
                             deviceList.addView(divider, new LinearLayout.LayoutParams(
                                     LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
@@ -341,7 +357,10 @@ public class MainActivity extends Activity {
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
-                    if (!isFinishing() && !isDestroyed()) showDeviceMessage("搜索失败：" + error.getMessage());
+                    if (!isFinishing() && !isDestroyed()) {
+                        setDiscoveryStatus("搜索失败");
+                        showDeviceMessage("搜索失败：" + error.getMessage());
+                    }
                 });
             } finally {
                 if (lock != null && lock.isHeld()) lock.release();
@@ -355,7 +374,18 @@ public class MainActivity extends Activity {
         view.setText(text); deviceList.addView(view);
     }
 
+    private void setDiscoveryStatus(String text) {
+        if (discoveryStatus == null) return;
+        discoveryStatus.setText(text);
+        discoveryStatus.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
+        Ui.margin(discoveryStatus, 0, 0, 0, Ui.dp(this, 6));
+    }
+
     private void play(DlnaRenderer target) {
+        if (target.controlUrl == null) {
+            Toast.makeText(this, "设备描述不完整，暂时无法控制该设备", Toast.LENGTH_LONG).show();
+            return;
+        }
         if (localVideo != null) {
             hideKeyboard(); session.castLocal(target, localVideo, localMime); openCastDetails();
             return;

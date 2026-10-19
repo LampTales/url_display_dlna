@@ -1,5 +1,7 @@
 package com.cloudmusic2ktv.dlna;
 
+import android.util.Log;
+
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
@@ -14,15 +16,18 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
+import java.net.MulticastSocket;
 import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -34,78 +39,294 @@ public final class DlnaRenderer {
     private static final Logger LOGGER = Logger.getLogger("UrlDisplayDlna");
     private static final String AV_TRANSPORT = "urn:schemas-upnp-org:service:AVTransport:1";
     private static final int HTTP_TIMEOUT_MS = 3000;
+    private static final int DESCRIPTION_ATTEMPTS = 3;
+    private static final int DESCRIPTION_RETRY_DELAY_MS = 250;
+    private static final String SSDP_HOST = "239.255.255.250:1900";
+    private static final int PREFERRED_SSDP_SOURCE_PORT = 2235;
+    private static final long DISCOVERY_CACHE_TTL_MS = 30_000L;
+    private static final Map<String, DiscoveryCandidate> DISCOVERY_CACHE = new LinkedHashMap<>();
+    private static final Pattern UUID_PATTERN = Pattern.compile("uuid:[^:>\\s]+", Pattern.CASE_INSENSITIVE);
+    private static final String[] DISCOVERY_TYPES = {
+            "urn:schemas-upnp-org:device:MediaRenderer:1",
+            "upnp:rootdevice",
+            "ssdp:all"
+    };
 
     public final String name;
     public final String location;
     public final String controlUrl;
+    /** True when the device description contained a usable AVTransport service. */
+    public final boolean descriptionComplete;
+    /** Human-readable diagnostic detail for devices retained from SSDP only. */
+    public final String discoveryDetail;
 
     DlnaRenderer(String name, String location, String controlUrl) {
+        this(name, location, controlUrl, controlUrl != null, null);
+    }
+
+    private DlnaRenderer(String name, String location, String controlUrl,
+                         boolean descriptionComplete, String discoveryDetail) {
         this.name = name;
         this.location = location;
         this.controlUrl = controlUrl;
+        this.descriptionComplete = descriptionComplete;
+        this.discoveryDetail = discoveryDetail;
     }
 
     public static List<DlnaRenderer> discover(int timeoutMs) throws IOException {
         List<DlnaRenderer> renderers = new ArrayList<>();
-        String searchRequest = "M-SEARCH * HTTP/1.1\r\n"
-                + "HOST: 239.255.255.250:1900\r\n"
-                + "MAN: \"ssdp:discover\"\r\n"
-                + "MX: 2\r\n"
-                + "ST: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
-        byte[] requestBytes = searchRequest.getBytes(StandardCharsets.US_ASCII);
-        Set<String> locations = new HashSet<>();
+        Map<String, DiscoveryCandidate> candidates = new LinkedHashMap<>();
+        synchronized (DISCOVERY_CACHE) {
+            long now = System.currentTimeMillis();
+            DISCOVERY_CACHE.entrySet().removeIf(entry -> now - entry.getValue().seenAt > DISCOVERY_CACHE_TTL_MS);
+            for (Map.Entry<String, DiscoveryCandidate> entry : DISCOVERY_CACHE.entrySet()) {
+                candidates.put(entry.getKey(), entry.getValue().copy());
+            }
+        }
+        InetAddress multicast = InetAddress.getByName("239.255.255.250");
 
-        try (DatagramSocket socket = new DatagramSocket()) {
-            socket.send(new DatagramPacket(
-                    requestBytes,
-                    requestBytes.length,
-                    InetAddress.getByName("239.255.255.250"),
-                    1900
-            ));
+        DatagramSocket discoverySocket;
+        try {
+            // Platinum, which OPPO Video uses, searches from UDP/2235. A few
+            // older renderers incorrectly send their response only to that
+            // source port, so prefer it and fall back if it is occupied.
+            discoverySocket = new DatagramSocket(PREFERRED_SSDP_SOURCE_PORT);
+        } catch (IOException occupied) {
+            discoverySocket = new DatagramSocket();
+        }
+        MulticastSocket notifySocket = null;
+        try {
+            // Renderers such as Pure K announce themselves with ssdp:alive
+            // instead of replying to every M-SEARCH. Listen on the SSDP
+            // multicast port as well as the search source port.
+            notifySocket = new MulticastSocket(1900);
+            notifySocket.setReuseAddress(true);
+            notifySocket.joinGroup(multicast);
+        } catch (IOException error) {
+            LOGGER.log(Level.FINE, "Unable to join the SSDP multicast group", error);
+            if (notifySocket != null) notifySocket.close();
+            notifySocket = null;
+        }
+        try (DatagramSocket socket = discoverySocket) {
             long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+            long nextSearch = 0;
             while (System.nanoTime() < deadline) {
-                long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
-                socket.setSoTimeout((int) Math.max(1, remainingMs));
-                try {
-                    byte[] responseBytes = new byte[4096];
-                    DatagramPacket response = new DatagramPacket(responseBytes, responseBytes.length);
-                    socket.receive(response);
-                    String headers = new String(
-                            response.getData(), 0, response.getLength(), StandardCharsets.ISO_8859_1
-                    );
-                    String location = header(headers, "location");
-                    if (location != null) {
-                        locations.add(location);
+                // Some renderers only answer rootdevice/ssdp:all and some do
+                // not answer the first M-SEARCH at all. Re-send the complete
+                // set periodically, as common mobile DLNA clients do.
+                long now = System.nanoTime();
+                if (now >= nextSearch) {
+                    for (String searchType : DISCOVERY_TYPES) {
+                        byte[] requestBytes = searchRequest(searchType).getBytes(StandardCharsets.US_ASCII);
+                        socket.send(new DatagramPacket(requestBytes, requestBytes.length, multicast, 1900));
+                        if (notifySocket != null) {
+                            notifySocket.send(new DatagramPacket(requestBytes, requestBytes.length, multicast, 1900));
+                        }
                     }
-                } catch (SocketTimeoutException error) {
-                    break;
+                    nextSearch = now + 1_200_000_000L;
+                }
+                long remainingMs = (deadline - System.nanoTime()) / 1_000_000L;
+                long untilNextSearchMs = (nextSearch - System.nanoTime()) / 1_000_000L;
+                int waitMs = (int) Math.max(1, Math.min(remainingMs, untilNextSearchMs));
+                boolean received = false;
+                socket.setSoTimeout(Math.min(waitMs, 100));
+                try {
+                    receiveCandidate(socket, candidates);
+                    received = true;
+                } catch (SocketTimeoutException ignored) { }
+                if (!received && notifySocket != null) {
+                    notifySocket.setSoTimeout(Math.min(waitMs, 100));
+                    try {
+                        receiveCandidate(notifySocket, candidates);
+                    } catch (SocketTimeoutException ignored) { }
                 }
             }
+        } finally {
+            if (notifySocket != null) notifySocket.close();
         }
 
         // Fetch descriptions after discovery, so slow HTTP responses do not
         // prevent us from collecting other devices' SSDP replies.
-        for (String location : locations) {
+        synchronized (DISCOVERY_CACHE) {
+            DISCOVERY_CACHE.clear();
+            DISCOVERY_CACHE.putAll(candidates);
+        }
+        for (DiscoveryCandidate candidate : candidates.values()) {
             try {
-                DlnaRenderer renderer = fromDescription(location);
+                DlnaRenderer renderer = fromDescriptionWithRetry(candidate);
                 if (renderer != null) {
                     renderers.add(renderer);
                 }
             } catch (IOException error) {
+                DlnaRenderer fallback = incompleteRenderer(candidate, error);
+                if (fallback != null) renderers.add(fallback);
+                Log.w("UrlDisplayDlna", "Unable to read renderer description at " + candidate.location, error);
                 LOGGER.log(Level.WARNING, "Unable to read a renderer description", error);
             }
         }
         return renderers;
     }
 
+    private static DlnaRenderer fromDescriptionWithRetry(DiscoveryCandidate candidate) throws IOException {
+        IOException lastError = null;
+        for (int attempt = 1; attempt <= DESCRIPTION_ATTEMPTS; attempt++) {
+            try {
+                return fromDescription(candidate.location);
+            } catch (IOException error) {
+                lastError = error;
+                if (attempt < DESCRIPTION_ATTEMPTS) {
+                    try {
+                        Thread.sleep(DESCRIPTION_RETRY_DELAY_MS);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw error;
+                    }
+                }
+            }
+        }
+        throw lastError;
+    }
+
+    private static void receiveCandidate(DatagramSocket socket, Map<String, DiscoveryCandidate> candidates) throws IOException {
+        byte[] responseBytes = new byte[4096];
+        DatagramPacket response = new DatagramPacket(responseBytes, responseBytes.length);
+        socket.receive(response);
+        String headers = new String(response.getData(), 0, response.getLength(), StandardCharsets.ISO_8859_1);
+        String location = header(headers, "location");
+        if (location != null) {
+            DiscoveryCandidate candidate = new DiscoveryCandidate(location,
+                    header(headers, "usn"), header(headers, "st"), header(headers, "nt"),
+                    header(headers, "server"), header(headers, "x-user-agent"),
+                    response.getAddress().getHostAddress());
+            String key = candidate.key();
+            DiscoveryCandidate previous = candidates.get(key);
+            if (previous == null) candidates.put(key, candidate);
+            else previous.merge(candidate);
+            Log.d("UrlDisplayDlna", "SSDP response from "
+                    + response.getAddress().getHostAddress()
+                    + " ST=" + header(headers, "st")
+                    + " USN=" + header(headers, "usn")
+                    + " LOCATION=" + location);
+        }
+    }
+
+    private static String searchRequest(String searchType) {
+        return "M-SEARCH * HTTP/1.1\r\n"
+                + "HOST: " + SSDP_HOST + "\r\n"
+                + "MAN: \"ssdp:discover\"\r\n"
+                + "MX: 3\r\n"
+                + "ST: " + searchType + "\r\n"
+                + "CONNECTION: close\r\n"
+                + "USER-AGENT: UPnP/1.0 DLNADOC/1.50 Platinum/1.0.5.13\r\n\r\n";
+    }
+
     private static DlnaRenderer fromDescription(String location) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(location).openConnection();
         connection.setConnectTimeout(HTTP_TIMEOUT_MS);
         connection.setReadTimeout(HTTP_TIMEOUT_MS);
-        try (InputStream input = connection.getInputStream()) {
-            return parseDescription(location, input);
+        connection.setRequestProperty("Accept", "text/xml, application/xml, */*;q=0.1");
+        connection.setRequestProperty("User-Agent", "UPnP/1.0 DLNADOC/1.50 Platinum/1.0.5.13");
+        connection.setRequestProperty("Connection", "close");
+        try {
+            int status = connection.getResponseCode();
+            Log.d("UrlDisplayDlna", "Renderer description " + location
+                    + " HTTP=" + status
+                    + " Content-Type=" + connection.getHeaderField("Content-Type"));
+            if (status < 200 || status >= 300) {
+                throw new IOException("设备描述请求失败（HTTP " + status + "）");
+            }
+            if (status == HttpURLConnection.HTTP_NO_CONTENT) {
+                throw new IOException("设备描述请求返回 HTTP 204");
+            }
+            InputStream input = connection.getInputStream();
+            if (input == null) throw new IOException("设备描述响应为空");
+            try (InputStream body = input) {
+            DlnaRenderer renderer = parseDescription(location, body);
+            if (renderer == null) {
+                Log.w("UrlDisplayDlna", "Renderer description has no AVTransport service: " + location);
+                throw new IOException("设备描述中没有 AVTransport 服务");
+            }
+            return renderer;
+            }
         } finally {
             connection.disconnect();
+        }
+    }
+
+    private static DlnaRenderer incompleteRenderer(DiscoveryCandidate candidate, IOException error) {
+        if (!candidate.advertisesAvTransport()) return null;
+        String name = candidate.displayName();
+        String control = candidate.isPureK() ? candidate.locationFor("/AVTransport/action") : null;
+        String detail = control == null ? "设备描述不可用，已保留 SSDP 候选" : "设备描述不可用，已使用兼容控制端点";
+        LOGGER.warning("Keeping incomplete renderer " + name + ": " + error.getMessage());
+        return new DlnaRenderer(name, candidate.location, control, false, detail);
+    }
+
+    static DlnaRenderer incompleteFromSsdp(String location, String usn, String st, String server,
+                                            String xUserAgent) {
+        DiscoveryCandidate candidate = new DiscoveryCandidate(location, usn, st, null, server, xUserAgent, null);
+        return incompleteRenderer(candidate, new IOException("test"));
+    }
+
+    private static final class DiscoveryCandidate {
+        String location, usn, st, nt, server, xUserAgent, sourceAddress;
+        boolean avTransportSeen;
+        long seenAt;
+
+        DiscoveryCandidate(String location, String usn, String st, String nt, String server,
+                           String xUserAgent, String sourceAddress) {
+            this.location = location; this.usn = usn; this.st = st; this.nt = nt;
+            this.server = server; this.xUserAgent = xUserAgent; this.sourceAddress = sourceAddress;
+            this.avTransportSeen = containsAvTransport(st) || containsAvTransport(nt) || containsAvTransport(usn);
+            this.seenAt = System.currentTimeMillis();
+        }
+
+        DiscoveryCandidate copy() {
+            DiscoveryCandidate copy = new DiscoveryCandidate(location, usn, st, nt, server, xUserAgent, sourceAddress);
+            copy.avTransportSeen = avTransportSeen;
+            copy.seenAt = seenAt;
+            return copy;
+        }
+
+        String key() {
+            Matcher matcher = UUID_PATTERN.matcher(usn == null ? "" : usn);
+            return matcher.find() ? matcher.group().toLowerCase(Locale.ROOT) : location;
+        }
+
+        void merge(DiscoveryCandidate other) {
+            if (other.location != null) location = other.location;
+            if (other.usn != null) usn = other.usn;
+            if (other.st != null) st = other.st;
+            if (other.nt != null) nt = other.nt;
+            if (other.server != null) server = other.server;
+            if (other.xUserAgent != null) xUserAgent = other.xUserAgent;
+            if (other.sourceAddress != null) sourceAddress = other.sourceAddress;
+            avTransportSeen |= other.avTransportSeen;
+            seenAt = System.currentTimeMillis();
+        }
+
+        boolean advertisesAvTransport() {
+            return avTransportSeen;
+        }
+
+        private static boolean containsAvTransport(String value) {
+            return value != null && value.toLowerCase(Locale.ROOT).contains("avtransport:1");
+        }
+
+        boolean isPureK() {
+            String values = (server == null ? "" : server) + " " + (xUserAgent == null ? "" : xUserAgent);
+            String lower = values.toLowerCase(Locale.ROOT);
+            return lower.contains("redsonic") || lower.contains("portable sdk for upnp devices/1.6.25");
+        }
+
+        String displayName() {
+            String suffix = sourceAddress == null ? "" : " · " + sourceAddress;
+            return isPureK() ? "纯K屏幕（描述不可用）" + suffix : "DLNA 设备（描述不可用）" + suffix;
+        }
+
+        String locationFor(String path) {
+            try { return new URL(location).toString().replaceFirst("/[^/]*$", path); }
+            catch (Exception ignored) { return null; }
         }
     }
 
