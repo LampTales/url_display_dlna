@@ -8,6 +8,7 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.ByteArrayOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
@@ -26,6 +27,13 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletionService;
+import java.util.concurrent.ExecutorCompletionService;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.logging.Level;
@@ -74,13 +82,22 @@ public final class DlnaRenderer {
     }
 
     public static List<DlnaRenderer> discover(int timeoutMs) throws IOException {
-        List<DlnaRenderer> renderers = new ArrayList<>();
-        Map<String, DiscoveryCandidate> candidates = new LinkedHashMap<>();
+        return discover(timeoutMs, available -> { });
+    }
+
+    /** Calls onAvailable on the discovery thread with a fresh usable-device snapshot. */
+    public static List<DlnaRenderer> discover(int timeoutMs, Consumer<List<DlnaRenderer>> onAvailable) throws IOException {
+        try (DescriptionResolver resolver = new DescriptionResolver(onAvailable)) {
+            return discoverWithResolver(timeoutMs, resolver);
+        }
+    }
+
+    private static List<DlnaRenderer> discoverWithResolver(int timeoutMs, DescriptionResolver resolver) throws IOException {
         synchronized (DISCOVERY_CACHE) {
             long now = System.currentTimeMillis();
             DISCOVERY_CACHE.entrySet().removeIf(entry -> now - entry.getValue().seenAt > DISCOVERY_CACHE_TTL_MS);
             for (Map.Entry<String, DiscoveryCandidate> entry : DISCOVERY_CACHE.entrySet()) {
-                candidates.put(entry.getKey(), entry.getValue().copy());
+                resolver.accept(entry.getValue().copy());
             }
         }
         InetAddress multicast = InetAddress.getByName("239.255.255.250");
@@ -111,6 +128,8 @@ public final class DlnaRenderer {
             long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
             long nextSearch = 0;
             while (System.nanoTime() < deadline) {
+                if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("搜索已取消");
+                resolver.drain();
                 // Some renderers only answer rootdevice/ssdp:all and some do
                 // not answer the first M-SEARCH at all. Re-send the complete
                 // set periodically, as common mobile DLNA clients do.
@@ -131,13 +150,13 @@ public final class DlnaRenderer {
                 boolean received = false;
                 socket.setSoTimeout(Math.min(waitMs, 100));
                 try {
-                    receiveCandidate(socket, candidates);
+                    receiveCandidate(socket, resolver);
                     received = true;
                 } catch (SocketTimeoutException ignored) { }
                 if (!received && notifySocket != null) {
                     notifySocket.setSoTimeout(Math.min(waitMs, 100));
                     try {
-                        receiveCandidate(notifySocket, candidates);
+                        receiveCandidate(notifySocket, resolver);
                     } catch (SocketTimeoutException ignored) { }
                 }
             }
@@ -145,31 +164,108 @@ public final class DlnaRenderer {
             if (notifySocket != null) notifySocket.close();
         }
 
-        // Fetch descriptions after discovery, so slow HTTP responses do not
-        // prevent us from collecting other devices' SSDP replies.
+        // Descriptions run concurrently with SSDP. Keep the search active until
+        // outstanding descriptions/retries finish, publishing each success early.
         synchronized (DISCOVERY_CACHE) {
             DISCOVERY_CACHE.clear();
-            DISCOVERY_CACHE.putAll(candidates);
+            for (Map.Entry<String, DiscoveryCandidate> entry : resolver.candidates.entrySet())
+                DISCOVERY_CACHE.put(entry.getKey(), entry.getValue().copy());
         }
-        for (DiscoveryCandidate candidate : candidates.values()) {
+        return resolver.finish();
+    }
+
+    /** Single owner (the discovery thread); HTTP workers only read candidate copies. */
+    static final class DescriptionResolver implements AutoCloseable {
+        final Map<String, DiscoveryCandidate> candidates = new LinkedHashMap<>();
+        private final Map<String, DiscoveryCandidate> scheduled = new LinkedHashMap<>();
+        private final Map<String, DlnaRenderer> results = new LinkedHashMap<>();
+        private final ExecutorService workers = Executors.newFixedThreadPool(4);
+        private final CompletionService<DescriptionResult> completed = new ExecutorCompletionService<>(workers);
+        private final Consumer<List<DlnaRenderer>> onAvailable;
+        private int pending;
+
+        DescriptionResolver(Consumer<List<DlnaRenderer>> onAvailable) { this.onAvailable = onAvailable; }
+
+        void accept(DiscoveryCandidate candidate) {
+            String key = candidate.key();
+            DiscoveryCandidate previous = candidates.get(key);
+            if (previous == null) candidates.put(key, candidate);
+            else { previous.merge(candidate); candidate = previous; }
+            DiscoveryCandidate existing = scheduled.get(key);
+            if (existing != null && existing.location.equals(candidate.location)) return;
+            DiscoveryCandidate snapshot = candidate.copy();
+            scheduled.put(key, snapshot);
+            // A changed LOCATION must be validated again; old in-flight replies
+            // are ignored even when they complete after the replacement.
+            if (results.remove(key) != null) publish();
+            pending++;
+            completed.submit(() -> {
+                try { return new DescriptionResult(key, snapshot, fromDescriptionWithRetry(snapshot), null); }
+                catch (IOException error) { return new DescriptionResult(key, snapshot, null, error); }
+            });
+        }
+
+        void drain() throws IOException {
+            Future<DescriptionResult> future;
+            while ((future = completed.poll()) != null) collect(future);
+        }
+
+        List<DlnaRenderer> finish() throws IOException {
             try {
-                DlnaRenderer renderer = fromDescriptionWithRetry(candidate);
-                if (renderer != null) {
-                    renderers.add(renderer);
-                }
-            } catch (IOException error) {
-                DlnaRenderer fallback = incompleteRenderer(candidate, error);
-                if (fallback != null) renderers.add(fallback);
-                Log.w("UrlDisplayDlna", "Unable to read renderer description at " + candidate.location, error);
-                LOGGER.log(Level.WARNING, "Unable to read a renderer description", error);
+                while (pending > 0) collect(completed.take());
+                return new ArrayList<>(results.values());
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("搜索已取消");
             }
         }
-        return renderers;
+
+        private void collect(Future<DescriptionResult> future) throws IOException {
+            try {
+                DescriptionResult result = future.get();
+                pending--;
+                if (scheduled.get(result.key) != result.candidate) return;
+                DlnaRenderer renderer = result.renderer;
+                if (result.error != null) {
+                    renderer = incompleteRenderer(candidates.get(result.key), result.error);
+                    LOGGER.log(Level.WARNING, "Unable to read renderer description at " + result.candidate.location, result.error);
+                }
+                if (renderer != null) {
+                    results.put(result.key, renderer);
+                    if (renderer.descriptionComplete && renderer.controlUrl != null) publish();
+                }
+            } catch (InterruptedException error) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("搜索已取消");
+            } catch (ExecutionException error) {
+                throw new IOException("设备描述处理失败", error.getCause());
+            }
+        }
+
+        private void publish() {
+            List<DlnaRenderer> available = new ArrayList<>();
+            for (DlnaRenderer renderer : results.values())
+                if (renderer.descriptionComplete && renderer.controlUrl != null) available.add(renderer);
+            onAvailable.accept(available);
+        }
+
+        @Override public void close() { workers.shutdownNow(); }
+    }
+
+    private static final class DescriptionResult {
+        final String key;
+        final DiscoveryCandidate candidate;
+        final DlnaRenderer renderer;
+        final IOException error;
+        DescriptionResult(String key, DiscoveryCandidate candidate, DlnaRenderer renderer, IOException error) {
+            this.key = key; this.candidate = candidate; this.renderer = renderer; this.error = error;
+        }
     }
 
     private static DlnaRenderer fromDescriptionWithRetry(DiscoveryCandidate candidate) throws IOException {
         IOException lastError = null;
         for (int attempt = 1; attempt <= DESCRIPTION_ATTEMPTS; attempt++) {
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("搜索已取消");
             try {
                 return fromDescription(candidate.location);
             } catch (IOException error) {
@@ -187,7 +283,7 @@ public final class DlnaRenderer {
         throw lastError;
     }
 
-    private static void receiveCandidate(DatagramSocket socket, Map<String, DiscoveryCandidate> candidates) throws IOException {
+    private static void receiveCandidate(DatagramSocket socket, DescriptionResolver resolver) throws IOException {
         byte[] responseBytes = new byte[4096];
         DatagramPacket response = new DatagramPacket(responseBytes, responseBytes.length);
         socket.receive(response);
@@ -198,10 +294,7 @@ public final class DlnaRenderer {
                     header(headers, "usn"), header(headers, "st"), header(headers, "nt"),
                     header(headers, "server"), header(headers, "x-user-agent"),
                     response.getAddress().getHostAddress());
-            String key = candidate.key();
-            DiscoveryCandidate previous = candidates.get(key);
-            if (previous == null) candidates.put(key, candidate);
-            else previous.merge(candidate);
+            resolver.accept(candidate);
             Log.d("UrlDisplayDlna", "SSDP response from "
                     + response.getAddress().getHostAddress()
                     + " ST=" + header(headers, "st")
@@ -229,7 +322,7 @@ public final class DlnaRenderer {
         connection.setRequestProperty("Connection", "close");
         try {
             int status = connection.getResponseCode();
-            Log.d("UrlDisplayDlna", "Renderer description " + location
+            LOGGER.fine("Renderer description " + location
                     + " HTTP=" + status
                     + " Content-Type=" + connection.getHeaderField("Content-Type"));
             if (status < 200 || status >= 300) {
@@ -243,7 +336,7 @@ public final class DlnaRenderer {
             try (InputStream body = input) {
             DlnaRenderer renderer = parseDescription(location, body);
             if (renderer == null) {
-                Log.w("UrlDisplayDlna", "Renderer description has no AVTransport service: " + location);
+                LOGGER.warning("Renderer description has no AVTransport service: " + location);
                 throw new IOException("设备描述中没有 AVTransport 服务");
             }
             return renderer;
@@ -268,7 +361,7 @@ public final class DlnaRenderer {
         return incompleteRenderer(candidate, new IOException("test"));
     }
 
-    private static final class DiscoveryCandidate {
+    static final class DiscoveryCandidate {
         String location, usn, st, nt, server, xUserAgent, sourceAddress;
         boolean avTransportSeen;
         long seenAt;

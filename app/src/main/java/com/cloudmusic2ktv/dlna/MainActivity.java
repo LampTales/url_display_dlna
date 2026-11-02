@@ -62,6 +62,8 @@ public class MainActivity extends Activity {
     private boolean settingLocal;
     private static final int PICK_LOCAL_VIDEO = 41;
     private boolean dragging;
+    private Thread discoveryThread;
+    private int availableDeviceCount;
 
     /**
      * EditText keeps focus when a click lands on an otherwise empty part of a
@@ -265,6 +267,10 @@ public class MainActivity extends Activity {
     @Override protected void onStart() { super.onStart(); session.attach(listener); }
     @Override protected void onResume() { super.onResume(); updateBackgroundOption(); }
     @Override protected void onStop() { session.detach(listener); super.onStop(); }
+    @Override protected void onDestroy() {
+        if (discoveryThread != null) discoveryThread.interrupt();
+        super.onDestroy();
+    }
     @Override protected void onSaveInstanceState(Bundle out) {
         out.putString("input", urlInput.getText().toString());
         if (localVideo != null) out.putString("localUri", localVideo.toString());
@@ -320,50 +326,62 @@ public class MainActivity extends Activity {
     }
 
     private void discover() {
+        if (discoveryThread != null && discoveryThread.isAlive()) return;
+        availableDeviceCount = 0;
         hideKeyboard(); scanButton.setEnabled(false); setDiscoveryStatus("正在搜索…");
         showDeviceMessage("等待搜索结果…");
-        new Thread(() -> {
+        discoveryThread = new Thread(() -> {
             WifiManager.MulticastLock lock = null;
             try {
                 WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
                 if (wifi == null) throw new IOException("没有可用 Wi-Fi");
                 lock = wifi.createMulticastLock("url_display_dlna"); lock.acquire();
-                List<DlnaRenderer> found = DlnaRenderer.discover(12000);
+                List<DlnaRenderer> found = DlnaRenderer.discover(12000, available -> runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    displayDiscoveredDevices(available, true);
+                }));
                 Log.i(LOG_TAG, "Discovery finished; renderer count=" + found.size());
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    List<DlnaRenderer> ordered = new ArrayList<>(found);
-                    // SSDP-only candidates remain available for diagnostics, not selection.
-                    ordered.removeIf(renderer -> !renderer.descriptionComplete || renderer.controlUrl == null);
-                    deviceList.removeAllViews();
-                    setDiscoveryStatus(ordered.isEmpty()
-                            ? "搜索完成，未发现可用设备"
-                            : "搜索完成，共发现 " + ordered.size() + " 台设备");
-                    if (ordered.isEmpty()) showDeviceMessage("没有发现可用设备，请确认同一 Wi-Fi 后重试");
-                    for (int i = 0; i < ordered.size(); i++) {
-                        DlnaRenderer target = ordered.get(i);
-                        TextView row = Ui.listRow(this, target.toString(), view -> play(target));
-                        deviceList.addView(row);
-                        if (i + 1 < ordered.size()) {
-                            View divider = new View(this); divider.setBackgroundColor(Ui.BORDER);
-                            deviceList.addView(divider, new LinearLayout.LayoutParams(
-                                    LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
-                        }
-                    }
-                    render();
+                    displayDiscoveredDevices(found, false);
                 });
             } catch (Exception error) {
                 runOnUiThread(() -> {
                     if (!isFinishing() && !isDestroyed()) {
-                        setDiscoveryStatus("搜索失败");
-                        showDeviceMessage("搜索失败：" + error.getMessage());
+                        setDiscoveryStatus(availableDeviceCount == 0 ? "搜索失败"
+                                : "搜索中断，已发现 " + availableDeviceCount + " 台设备");
+                        if (availableDeviceCount == 0) showDeviceMessage("搜索失败：" + error.getMessage());
                     }
                 });
             } finally {
                 if (lock != null && lock.isHeld()) lock.release();
                 runOnUiThread(() -> { if (!isDestroyed()) scanButton.setEnabled(true); });
             }
-        }, "dlna-discovery").start();
+        }, "dlna-discovery");
+        discoveryThread.start();
+    }
+
+    private void displayDiscoveredDevices(List<DlnaRenderer> found, boolean searching) {
+        List<DlnaRenderer> available = new ArrayList<>(found);
+        // SSDP-only candidates remain available for diagnostics, not selection.
+        available.removeIf(renderer -> !renderer.descriptionComplete || renderer.controlUrl == null);
+        availableDeviceCount = available.size();
+        setDiscoveryStatus(searching ? "正在搜索，已发现 " + available.size() + " 台设备…"
+                : available.isEmpty() ? "搜索完成，未发现可用设备"
+                : "搜索完成，共发现 " + available.size() + " 台设备");
+        deviceList.removeAllViews();
+        if (available.isEmpty()) showDeviceMessage(searching ? "等待搜索结果…"
+                : "没有发现可用设备，请确认同一 Wi-Fi 后重试");
+        for (int i = 0; i < available.size(); i++) {
+            DlnaRenderer target = available.get(i);
+            deviceList.addView(Ui.listRow(this, target.toString(), view -> play(target)));
+            if (i + 1 < available.size()) {
+                View divider = new View(this); divider.setBackgroundColor(Ui.BORDER);
+                deviceList.addView(divider, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, Ui.dp(this, 1)));
+            }
+        }
+        render();
     }
 
     private void showDeviceMessage(String text) {
