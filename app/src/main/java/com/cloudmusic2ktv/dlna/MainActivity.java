@@ -36,7 +36,6 @@ import android.content.ActivityNotFoundException;
 import java.io.IOException;
 import java.util.List;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import android.provider.OpenableColumns;
@@ -334,18 +333,16 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     List<DlnaRenderer> ordered = new ArrayList<>(found);
-                    ordered.sort(Comparator.comparing(renderer -> renderer.descriptionComplete ? 0 : 1));
+                    // SSDP-only candidates remain available for diagnostics, not selection.
+                    ordered.removeIf(renderer -> !renderer.descriptionComplete || renderer.controlUrl == null);
                     deviceList.removeAllViews();
                     setDiscoveryStatus(ordered.isEmpty()
-                            ? "搜索完成，未发现设备"
+                            ? "搜索完成，未发现可用设备"
                             : "搜索完成，共发现 " + ordered.size() + " 台设备");
-                    if (ordered.isEmpty()) showDeviceMessage("没有发现设备，请确认同一 Wi-Fi 后重试");
+                    if (ordered.isEmpty()) showDeviceMessage("没有发现可用设备，请确认同一 Wi-Fi 后重试");
                     for (int i = 0; i < ordered.size(); i++) {
                         DlnaRenderer target = ordered.get(i);
-                        String label = target.descriptionComplete ? target.toString()
-                                : target.toString() + " · 描述不可用，可能无法投屏";
-                        TextView row = Ui.listRow(this, label, view -> play(target));
-                        if (!target.descriptionComplete) row.setTextColor(Ui.MUTED);
+                        TextView row = Ui.listRow(this, target.toString(), view -> play(target));
                         deviceList.addView(row);
                         if (i + 1 < ordered.size()) {
                             View divider = new View(this); divider.setBackgroundColor(Ui.BORDER);
