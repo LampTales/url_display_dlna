@@ -1,6 +1,8 @@
 # url_display_dlna
 
-一个面向 Android 的 DLNA 视频投屏控制器，主要用于把 CloudMusic2KTV 等项目提供的视频直链投送到局域网内的 DLNA MediaRenderer。应用本身不解析网页，也不负责视频转码。
+一个面向 Android 的 DLNA 视频投屏控制器，将视频的直链直接或通过手机中转投送到局域网内的 DLNA 播放设备，也可选择本地视频文件进行中转投屏。
+
+本项目解决 [CloudMusic2KTV](https://github.com/LampTales/cloudmusic2ktv) 的最后一公里问题：在其网页中点击投屏，即可将视频链接分享至本应用。使用直链投屏时，DLNA 播放设备直接从服务器拉取视频，无需手机下载视频内容。
 
 ## 功能
 
