@@ -53,6 +53,7 @@ public class MainActivity extends Activity {
     private TextView discoveryStatus;
     private SeekBar seekBar;
     private CheckBox relayMode;
+    private CheckBox liveMode;
     private TextView relayHint;
     private CheckBox keepAwake;
     private Button backgroundButton;
@@ -179,6 +180,15 @@ public class MainActivity extends Activity {
         relayHint = Ui.label(this, "本地视频投屏将自动通过手机中转", 13, Ui.MUTED);
         relayHint.setText("本地视频投屏将自动通过手机中转");
         root.addView(relayHint);
+        liveMode = new CheckBox(this);
+        liveMode.setText("流式兼容模式（实验）");
+        liveMode.setChecked(getPreferences(MODE_PRIVATE).getBoolean("liveMode", false));
+        liveMode.setOnCheckedChangeListener((button, checked) -> {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("liveMode", checked).apply();
+            updateBackgroundOption();
+        });
+        root.addView(liveMode);
+        root.addView(Ui.label(this, "由手机处理暂停和进度，需要持续转码；屏幕可能有缓冲延迟", 13, Ui.MUTED));
         keepAwake = new CheckBox(this);
         keepAwake.setText("中转时保持常亮");
         keepAwake.setChecked(getPreferences(MODE_PRIVATE).getBoolean("keepAwake", true));
@@ -284,13 +294,14 @@ public class MainActivity extends Activity {
         if (info != null && "ERROR_OCCURRED".equals(info.status)) state = "设备报告播放错误";
         if (info != null && !session.reachable) state = "状态暂不可用";
         stateText.setText(session.renderer == null ? "未连接设备" : session.renderer + "\n" + state
-                + (session.relaying ? " · 手机中转" : " · 直链"));
+                + (session.live != null ? " · 流式兼容" : session.relaying ? " · 手机中转" : " · 直链"));
         if (castingBar != null) {
             castingBar.setVisibility(session.renderer == null ? View.GONE : View.VISIBLE);
             castingBar.setText(session.renderer == null ? "未连接设备" : "投屏中 · " + session.renderer);
             castingBar.setTextColor(Ui.BLACK);
         }
         relayMode.setEnabled(!session.busy);
+        liveMode.setEnabled(!session.busy);
         relayMode.setText("手机中转");
         relayHint.setText("本地视频投屏将自动通过手机中转");
         localButton.setEnabled(!session.busy);
@@ -402,19 +413,25 @@ public class MainActivity extends Activity {
             return;
         }
         if (localVideo != null) {
-            hideKeyboard(); session.castLocal(target, localVideo, localMime); openCastDetails();
+            hideKeyboard();
+            if (liveMode.isChecked()) session.castLive(target, localVideo);
+            else session.castLocal(target, localVideo, localMime);
+            openCastDetails();
             return;
         }
         String url = urlInput.getText().toString().trim();
         try { DlnaRenderer.validateUrl(url); }
         catch (IOException error) { urlInput.setError(error.getMessage()); return; }
-        if (relayMode.isChecked() && Build.VERSION.SDK_INT >= 33
+        if ((relayMode.isChecked() || liveMode.isChecked()) && Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
                 && !getPreferences(MODE_PRIVATE).getBoolean("notificationAsked", false)) {
             getPreferences(MODE_PRIVATE).edit().putBoolean("notificationAsked", true).apply();
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
-        hideKeyboard(); session.cast(target, url, relayMode.isChecked()); openCastDetails();
+        hideKeyboard();
+        if (liveMode.isChecked()) session.castLive(target, Uri.parse(url));
+        else session.cast(target, url, relayMode.isChecked());
+        openCastDetails();
     }
 
     private void chooseLocalVideo() {
@@ -463,12 +480,12 @@ public class MainActivity extends Activity {
 
     private void updateBackgroundOption() {
         if (backgroundButton == null) return;
-        keepAwake.setVisibility(relayMode.isChecked() || session.relaying ? View.VISIBLE : View.GONE);
+        keepAwake.setVisibility(relayMode.isChecked() || liveMode.isChecked() || session.relaying ? View.VISIBLE : View.GONE);
         if (keepAwake.isChecked() && session.relaying)
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         PowerManager power = getSystemService(PowerManager.class);
-        backgroundButton.setVisibility(relayMode.isChecked() && !power.isIgnoringBatteryOptimizations(getPackageName())
+        backgroundButton.setVisibility((relayMode.isChecked() || liveMode.isChecked()) && !power.isIgnoringBatteryOptimizations(getPackageName())
                 ? View.VISIBLE : View.GONE);
     }
 

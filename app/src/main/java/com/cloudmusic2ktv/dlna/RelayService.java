@@ -18,13 +18,14 @@ public final class RelayService extends Service {
     private static final String CHANNEL = "phone-relay";
     private final LocalBinder binder = new LocalBinder();
     private final Set<HttpRelay> relays = new HashSet<>();
+    private final java.util.Map<HttpRelay, LiveTranscoder> liveStreams = new java.util.HashMap<>();
     private final Handler main = new Handler(Looper.getMainLooper());
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private ConnectivityManager connectivity;
     private volatile Network network;
     private volatile InetAddress address;
-    private boolean closed;
+    private volatile boolean closed;
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onLost(Network lost) {
             if (lost.equals(network)) lostNetwork();
@@ -91,6 +92,23 @@ public final class RelayService extends Service {
         }, rendererUrl);
     }
 
+    HttpRelay prepareLive(android.net.Uri uri, String rendererUrl) throws IOException {
+        return prepareSource((local, selected) -> {
+            LiveTranscoder live = new LiveTranscoder(this, uri);
+            try {
+                HttpRelay endpoint = new HttpRelay(local, ".ts", live.stream,
+                        (method, status, bytes) -> Log.i("UrlDisplayDlna", "Live " + method + " status=" + status + " bytes=" + bytes));
+                synchronized (this) {
+                    if (closed) { endpoint.close(); throw new IOException("手机中转已停止"); }
+                    liveStreams.put(endpoint, live);
+                }
+                return endpoint;
+            } catch (Exception error) { live.close(); throw error; }
+        }, rendererUrl);
+    }
+
+    synchronized LiveTranscoder live(HttpRelay relay) { return liveStreams.get(relay); }
+
     private interface HttpRelaySourceFactory { HttpRelay create(InetAddress local, Network selected) throws IOException; }
 
     private HttpRelay prepareSource(HttpRelaySourceFactory factory, String rendererUrl) throws IOException {
@@ -114,12 +132,19 @@ public final class RelayService extends Service {
         if (chosen == null) throw new IOException("手机中转需要可用的 Wi-Fi IPv4 网络");
         final Network selected = chosen;
         HttpRelay relay = factory.create(local, selected);
-        relays.add(relay); network = chosen; address = local;
+        synchronized (this) {
+            if (closed) { discard(relay); throw new IOException("手机中转已停止"); }
+            relays.add(relay); network = chosen; address = local;
+        }
         return relay;
     }
 
     synchronized void discard(HttpRelay relay) {
-        if (relay != null) { relays.remove(relay); relay.close(); }
+        if (relay != null) {
+            relays.remove(relay); relay.close();
+            LiveTranscoder live = liveStreams.remove(relay);
+            if (live != null) live.close();
+        }
     }
 
     private void lostNetwork() {
@@ -128,6 +153,8 @@ public final class RelayService extends Service {
 
     @Override public synchronized void onDestroy() {
         closed = true;
+        for (LiveTranscoder live : liveStreams.values()) live.close();
+        liveStreams.clear();
         for (HttpRelay relay : relays) relay.close();
         relays.clear();
         if (connectivity != null) connectivity.unregisterNetworkCallback(networkCallback);

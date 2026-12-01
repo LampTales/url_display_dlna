@@ -11,7 +11,7 @@
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <application
         android:theme="@style/AppTheme"
-        android:label="URL Display DLNA"
+        android:label="${appLabel}"
         android:usesCleartextTraffic="true">
         <service android:name="com.cloudmusic2ktv.dlna.RelayService"
             android:exported="false" android:foregroundServiceType="connectedDevice" />

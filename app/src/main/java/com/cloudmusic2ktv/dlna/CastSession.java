@@ -28,6 +28,7 @@ final class CastSession {
     String message = "选择设备后开始投屏";
     boolean busy, reachable;
     boolean relaying;
+    LiveTranscoder live;
     private Application context;
     private RelayService service;
     private HttpRelay relay;
@@ -43,7 +44,7 @@ final class CastSession {
 
     void attach(Listener value) { listener = value; publish(); schedule(); }
     void detach(Listener value) {
-        if (listener == value) { listener = null; main.removeCallbacks(tick); }
+        if (listener == value) { listener = null; main.removeCallbacks(tick); schedule(); }
     }
 
     void cast(DlnaRenderer target, String url, boolean useRelay) {
@@ -53,6 +54,10 @@ final class CastSession {
     void castLocal(DlnaRenderer target, Uri uri, String mime) {
         if (uri == null) return;
         castRequest(target, uri.toString(), true, owner -> owner.prepareLocal(uri, mime, target.controlUrl));
+    }
+
+    void castLive(DlnaRenderer target, Uri uri) {
+        castRequest(target, uri.toString(), true, owner -> owner.prepareLive(uri, target.controlUrl));
     }
 
     private interface RelayFactory { HttpRelay create(RelayService owner) throws Exception; }
@@ -87,8 +92,15 @@ final class CastSession {
         }
         renderer = target; mediaUrl = displayUrl; info = null; reachable = false; playbackStarted = false;
         RelayService owner = service;
+        LiveTranscoder previousLive = live;
+        HttpRelay previousRelay = relay;
+        if (previousLive != null) { live = null; relay = null; }
         HttpRelay[] candidate = new HttpRelay[1];
         command("正在投送视频…", () -> {
+            if (previousLive != null) {
+                owner.discard(previousRelay);
+                previousLive.awaitClosed();
+            }
             if (useRelay) candidate[0] = factory.create(owner);
             target.play(useRelay ? candidate[0].url() : displayUrl);
         }, false, error -> {
@@ -96,6 +108,7 @@ final class CastSession {
                 playbackStarted = true;
                 if (useRelay) {
                     owner.discard(relay); relay = candidate[0]; relaying = true;
+                    live = owner.live(relay);
                 } else releaseRelay();
             } else {
                 if (owner != null) owner.discard(candidate[0]);
@@ -108,6 +121,9 @@ final class CastSession {
         if (renderer == null || info == null) return;
         DlnaRenderer target = renderer;
         boolean pause = "PLAYING".equals(info.state);
+        if (live != null) {
+            live.setPaused(pause); info = live.info(); message = ""; publish(); return;
+        }
         command(pause ? "正在暂停…" : "正在继续播放…", () -> {
             if (pause) target.pause(); else target.resume();
         }, false);
@@ -115,6 +131,7 @@ final class CastSession {
 
     void seek(long seconds) {
         if (renderer == null) return;
+        if (live != null) { live.seek(seconds); message = "正在调整源视频进度，屏幕可能有缓冲延迟"; publish(); return; }
         DlnaRenderer target = renderer;
         command("正在调整进度…", () -> target.seek(seconds), false);
     }
@@ -122,12 +139,19 @@ final class CastSession {
     void stop() {
         if (renderer == null) return;
         DlnaRenderer target = renderer;
+        if (live != null) {
+            // Closing the source guarantees termination even if the receiver rejects Stop.
+            releaseRelay();
+            command("正在停止并断开…", target::stop, true, error -> { if (error != null) forget(); });
+            return;
+        }
         command("正在停止并断开…", target::stop, true);
     }
 
     void stopFromNotification() {
         if (busy) { stopRequested = true; return; }
         if (renderer == null) { releaseRelay(); return; }
+        if (live != null) { stop(); return; }
         DlnaRenderer target = renderer;
         command("正在停止并断开…", target::stop, true, error -> { if (error != null) forget(); });
     }
@@ -147,7 +171,7 @@ final class CastSession {
             binding = null;
         }
         if (context != null) context.stopService(new Intent(context, RelayService.class));
-        service = null; relay = null; relaying = false;
+        service = null; relay = null; live = null; relaying = false;
     }
 
     void forget() {
@@ -197,11 +221,24 @@ final class CastSession {
 
     private void schedule() {
         main.removeCallbacks(tick);
-        if (listener != null && renderer != null && !busy && !polling) main.postDelayed(tick, 1000);
+        if ((listener != null || live != null) && renderer != null && !busy && !polling) main.postDelayed(tick, 1000);
     }
 
     private void poll() {
-        if (renderer == null || busy || polling || listener == null) return;
+        if (renderer == null || busy || polling || (listener == null && live == null)) return;
+        if (live != null) {
+            if (live.failure() != null) {
+                String error = live.failure(); forget(); message = error; publish(); return;
+            }
+            info = live.info(); reachable = true;
+            if (live.ended()) {
+                // The producer finishes the HTTP body; allow the receiver to drain its buffered tail.
+                releaseRelay(); renderer = null; info = null; reachable = false;
+                message = "源视频已结束，屏幕可能仍在播放缓冲内容"; publish(); return;
+            }
+            if (!message.startsWith("操作失败：")) message = "手机控制播放进度；屏幕可能有缓冲延迟";
+            publish(); schedule(); return;
+        }
         DlnaRenderer target = renderer;
         polling = true;
         worker.execute(() -> {

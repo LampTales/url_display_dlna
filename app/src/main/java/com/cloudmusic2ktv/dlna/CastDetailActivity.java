@@ -82,10 +82,13 @@ public final class CastDetailActivity extends Activity {
             return;
         }
         DlnaRenderer.PlaybackInfo info = session.info;
+        if (session.relaying && getSharedPreferences(MainActivity.class.getName(), MODE_PRIVATE).getBoolean("keepAwake", true))
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         boolean active = info != null && ("PLAYING".equals(info.state) || "PAUSED_PLAYBACK".equals(info.state));
         deviceText.setText(session.renderer == null ? "未连接设备" : session.renderer.toString());
         stateText.setText(info == null ? (session.renderer == null ? "等待投屏" : "正在连接…") : label(info.state)
-                + (session.relaying ? " · 手机中转" : " · 直链"));
+                + (session.live != null ? " · 流式兼容" : session.relaying ? " · 手机中转" : " · 直链"));
         messageText.setText(session.message == null ? "" : session.message);
         pauseButton.setText(info != null && "PAUSED_PLAYBACK".equals(info.state) ? "继续播放" : "暂停");
         pauseButton.setEnabled(!session.busy && session.reachable && active);

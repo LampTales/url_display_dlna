@@ -12,6 +12,13 @@ android {
         targetSdk 35
         versionCode 7
         versionName '0.6.0'
+        testInstrumentationRunner 'com.cloudmusic2ktv.dlna.LiveSmokeInstrumentation'
+        if (project.hasProperty('isolatedLiveTest')) {
+            applicationIdSuffix '.livetest'
+            manifestPlaceholders = [appLabel: 'URL Display DLNA 流式测试']
+        } else {
+            manifestPlaceholders = [appLabel: 'URL Display DLNA']
+        }
     }
 }
 

@@ -477,7 +477,7 @@ public final class DlnaRenderer {
     public void play(String mediaUrl) throws IOException {
         validateUrl(mediaUrl);
         String path = new URL(mediaUrl).getPath().toLowerCase(Locale.ROOT);
-        String mime = path.endsWith(".mp4") ? "video/mp4" : "video/*";
+        String mime = path.endsWith(".mp4") ? "video/mp4" : path.endsWith(".ts") ? "video/MP2T" : "video/*";
         String metadata = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\""
                 + " xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
                 + " xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
